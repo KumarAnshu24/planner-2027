@@ -1,11 +1,12 @@
-/* Licence unlock (Lemon Squeezy), first-run setup, app install and backup reminders.
+/* Licence unlock (Gumroad licence keys), first-run setup, app install and backup reminders.
    Everything here runs in the browser: there is no server of ours. */
 'use strict';
 (() => {
   const P = window.PRODUCT || {};
   const LIC_KEY = 'webPlannerPE.license';
-  const LS_API = 'https://api.lemonsqueezy.com/v1/licenses/';
-  const configured = !!P.lsStoreId;
+  const GUMROAD_VERIFY = 'https://api.gumroad.com/v2/licenses/verify';
+  const configured = !!P.gumroadProductId;
+  const MAX = Math.max(1, +P.maxDevices || 5);
   const devHost = location.protocol === 'file:' || ['localhost', '127.0.0.1'].includes(location.hostname);
   const REVALIDATE_MS = 7 * 864e5;
   let installPrompt = null;
@@ -14,20 +15,15 @@
   const setLic = (v) => { try { v ? localStorage.setItem(LIC_KEY, JSON.stringify(v)) : localStorage.removeItem(LIC_KEY); } catch (e) { /* ignore */ } };
   const mask = (k) => (k ? k.slice(0, 4) + '••••-••••-' + k.slice(-4) : '');
 
-  function device() {
-    const u = navigator.userAgent;
-    const os = /iPhone/.test(u) ? 'iPhone' : /iPad/.test(u) || (/Mac/.test(u) && navigator.maxTouchPoints > 1) ? 'iPad'
-      : /Android/.test(u) ? 'Android' : /Mac/.test(u) ? 'Mac' : /Windows/.test(u) ? 'Windows' : /Linux/.test(u) ? 'Linux' : 'Device';
-    return `${os} · ${new Date().toISOString().slice(0, 10)}`;
+  // Ask Gumroad about a key. `count` adds one to the key's activation count (only when unlocking a new device).
+  async function verify(key, count) {
+    const body = new URLSearchParams({ product_id: P.gumroadProductId, license_key: key, increment_uses_count: count ? 'true' : 'false' });
+    const r = await fetch(GUMROAD_VERIFY, { method: 'POST', headers: { Accept: 'application/json' }, body });
+    let d = {};
+    try { d = await r.json(); } catch (e) { /* ignore */ }
+    return d;
   }
-  async function api(path, fields) {
-    const body = new URLSearchParams(fields);
-    const r = await fetch(LS_API + path, { method: 'POST', headers: { Accept: 'application/json' }, body });
-    let data = {};
-    try { data = await r.json(); } catch (e) { /* ignore */ }
-    return data;
-  }
-  const rightProduct = (m) => m && +m.store_id === +P.lsStoreId && (!P.lsProductId || +m.product_id === +P.lsProductId);
+  const revokedPurchase = (pu) => !!pu && (pu.refunded || pu.chargebacked || (pu.disputed && !pu.dispute_won) || !!pu.subscription_cancelled_at || !!pu.subscription_failed_at);
 
   /* ---------- overlay ---------- */
   function overlay(html) {
@@ -48,7 +44,7 @@
       <div class="gate-row"><input class="in" id="licIn" placeholder="XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" data-enter="lic-go">
       <button class="btn primary" data-act="lic-go" id="licBtn">Unlock</button></div>
       <p class="gate-msg" id="licMsg">${esc(msg)}</p>
-      ${!configured ? `<p class="gate-warn">Seller setup: add your Lemon Squeezy store ID in <b>js/product.js</b>.${devHost ? ' You’re on a local copy, so you can preview without a key.' : ''}</p>` : ''}
+      ${!configured ? `<p class="gate-warn">Seller setup: add your Gumroad product ID in <b>js/product.js</b>.${devHost ? ' You’re on a local copy, so you can preview without a key.' : ''}</p>` : ''}
       <div class="gate-links">${P.buyUrl ? `<a class="btn" href="${esc(P.buyUrl)}" target="_blank" rel="noopener">Buy a licence</a>` : ''}
       ${!configured && devHost ? '<button class="btn ghost" data-act="lic-dev">Preview without a key →</button>' : ''}
       ${P.supportEmail ? `<a class="btn ghost" href="mailto:${esc(P.supportEmail)}">Help</a>` : ''}</div>`);
@@ -89,38 +85,39 @@
     if (!configured) { msg.textContent = 'This copy isn’t connected to a store yet (seller: see js/product.js).'; return; }
     btn.disabled = true; btn.textContent = 'Checking…'; msg.textContent = '';
     try {
-      const d = await api('activate', { license_key: key, instance_name: device() });
-      if (d.activated && rightProduct(d.meta)) {
-        setLic({ key, instance: d.instance?.id, at: Date.now(), checked: Date.now() });
+      const d = await verify(key, true);
+      if (!d.success) {
+        msg.textContent = /disabled/i.test(d.message || '') ? 'This licence key has been disabled. Please contact support.'
+          : 'That key wasn’t recognised. Check it matches your purchase email exactly.';
+      } else if (revokedPurchase(d.purchase)) {
+        msg.textContent = 'This purchase was refunded or cancelled, so the key no longer works.';
+      } else if ((d.uses || 0) > MAX) {
+        msg.textContent = `This key has already been used on ${MAX} devices. Contact support if you need to move to a new one.`;
+      } else {
+        setLic({ key, at: Date.now(), checked: Date.now() });
         toast('Unlocked. Welcome!');
         check();
         return;
       }
-      if (d.activated && d.instance?.id) api('deactivate', { license_key: key, instance_id: d.instance.id }); // key from another product: give the slot back
-      msg.textContent = d.activated ? 'That key is for a different product.'
-        : /limit/i.test(d.error || '') ? 'This key is already active on the maximum number of devices. Deactivate an old device (Me tab there) or contact support.'
-        : /not found|invalid/i.test(d.error || '') ? 'That key wasn’t recognised. Check it matches your purchase email exactly.'
-        : (d.error || 'Couldn’t unlock. Please try again.');
     } catch (e) {
       msg.textContent = 'Couldn’t reach the licence server. Check your internet connection and try again.';
     }
     btn.disabled = false; btn.textContent = 'Unlock';
   }
 
-  // Re-check about once a week (refunds / disabled keys); stays unlocked when offline.
+  // Re-check about once a week (refunds / disabled keys) without counting a new device; stays unlocked when offline.
   async function revalidate() {
     const l = lic();
     if (!l || !configured || !navigator.onLine || Date.now() - (l.checked || 0) < REVALIDATE_MS) return;
     try {
-      const d = await api('validate', { license_key: l.key, instance_id: l.instance || '' });
-      const status = d.license_key?.status;
-      const revoked = d.valid === false && (status === 'disabled' || status === 'expired' || /not found/i.test(d.error || ''));
-      if (revoked || (d.meta && !rightProduct(d.meta))) {
+      const d = await verify(l.key, false);
+      const knownAnswer = typeof d.success === 'boolean';
+      if (knownAnswer && (!d.success || revokedPurchase(d.purchase))) {
         setLic(null);
         licenceScreen('This device’s licence is no longer active. Your planner data is still here — enter a valid key to continue.');
         return;
       }
-      if (d.valid) setLic({ ...l, checked: Date.now() });
+      if (d.success) setLic({ ...l, checked: Date.now() });
     } catch (e) { /* offline or blocked: try again next launch */ }
   }
 
@@ -169,7 +166,7 @@
       const l = lic();
       c.innerHTML = head('star', 'Licence') + (l
         ? `<p style="margin:0 0 4px">Unlocked on this device</p><p class="sub" style="margin:0 0 12px">Key ${esc(mask(l.key))} · since ${fmtShort(keyOf(new Date(l.at)))}</p>
-           <button class="btn danger" data-act="lic-off">Deactivate this device</button><p class="sub" style="margin:8px 0 0">Frees this device’s slot so you can use the key elsewhere. Export a backup first if you’re moving.</p>`
+           <button class="btn danger" data-act="lic-off">Remove licence from this device</button><p class="sub" style="margin:8px 0 0">Your key works on up to ${MAX} devices. Moving to a new one? Export a backup first, then Import it there.</p>`
         : `<p class="sub" style="margin:0">Preview mode (no licence).</p>`);
     }
     const i = $('#installCard');
@@ -190,8 +187,7 @@
   A['bk-later'] = () => { setMeta({ snooze: Date.now() + 7 * 864e5 }); hideBackup(); };
   A['lic-off'] = async () => {
     const l = lic();
-    if (!l || !confirm('Deactivate this device? You’ll need your licence key to unlock it again. Your planner data stays here.')) return;
-    try { await api('deactivate', { license_key: l.key, instance_id: l.instance || '' }); } catch (e) { /* still remove locally */ }
+    if (!l || !confirm('Remove the licence from this device? You’ll need your key to unlock it again (it counts as a new device). Your planner data stays here.')) return;
     setLic(null); check();
   };
   A.install = async () => {
